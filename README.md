@@ -151,6 +151,47 @@ node tests/check_connections_ui.cjs
 
 `deploy/install_executor.py` 负责校验语法、备份原文件并将两个适配模块安装到增强插件。单 CMS 模式下，权限为 600 的 `/config/frame-executor.json` 仅保存 `query_mode="local"` 与 `public_gateway_url`（本机 CMS 的公开地址，须与网站 CMS 地址一致），不保存其他实例的地址或凭据。本机查源直接调用进程内 RE0 客户端，失败时不会回退到其他 CMS。RE0 账号在这台 CMS 内完成授权。
 
+#### 全新 CMS 的连接密钥与适配模块
+
+原版 CMS 不包含拾影的连接密钥或适配模块，`install_executor.py` 也不会创建密钥。以下步骤适用于**已安装兼容增强插件**的 CMS：容器内的 `/cms/cms-api/usercustomize.py` 必须提供 RE0 客户端、订阅 Hook 和 `_make_panso_middleware` 等接口。本仓库只提供 FRAME 适配模块，不提供该基础增强插件；若这些前提不满足，不能仅靠生成密钥完成接入。先在该 CMS 中完成 RE0 授权，并确保 CMS 能访问 RE0 和 115。
+
+在 CMS 服务器操作，先进入本仓库目录。将容器名和地址改为自己的实际值；地址须从拾影服务器可访问，并与拾影设置中填写的 CMS 地址一致（不要带末尾斜杠）。CMS 容器的 `/config` 和 `usercustomize.py` 应使用持久化挂载，否则重建容器可能丢失密钥或适配代码。
+
+```bash
+FRAME_CMS_CONTAINER='你的CMS容器名'
+FRAME_CMS_URL='https://你的CMS地址'
+```
+
+首次创建随机密钥，文件权限为 600。若文件已存在，命令会报错并保留原密钥，不要删除它来重试。CMS 进程必须有权限读取该文件。
+
+```bash
+docker exec "$FRAME_CMS_CONTAINER" python -S -c 'import os,secrets; p="/config/frame-executor.token"; fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600); os.write(fd,secrets.token_hex(32).encode()); os.close(fd); print("连接密钥已创建")'
+```
+
+首次创建本机查询配置；若文件已存在，也会保留现有配置，不会覆盖。
+
+```bash
+docker exec -e FRAME_CMS_URL="$FRAME_CMS_URL" "$FRAME_CMS_CONTAINER" python -S -c 'import os,json; p="/config/frame-executor.json"; fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600); data={"query_mode":"local","public_gateway_url":os.environ["FRAME_CMS_URL"]}; os.write(fd,json.dumps(data).encode()); os.close(fd); print("CMS 查询配置已创建")'
+```
+
+将两个适配模块和安装器复制到 CMS，安装后重启使修改生效。安装器会先备份原插件；如报告缺少插入点或其他错误，先检查增强插件版本，不要强行修改。
+
+```bash
+docker cp deploy/cms_bridge.py "$FRAME_CMS_CONTAINER:/config/frame-bridge.py"
+docker cp deploy/cms_executor.py "$FRAME_CMS_CONTAINER:/config/frame-executor.py"
+docker cp deploy/install_executor.py "$FRAME_CMS_CONTAINER:/config/install_executor.py"
+docker exec "$FRAME_CMS_CONTAINER" python -S /config/install_executor.py
+docker restart "$FRAME_CMS_CONTAINER"
+```
+
+在自己的终端读取密钥，并粘贴到拾影管理员设置的“CMS 连接密钥”；不要将密钥发到聊天、日志或公开仓库。将同一地址填入 CloudMediaSync 地址，保存后分别测试 CMS 和 RE0 授权。如果设置页仍显示分开的 RE0 查询端和 CMS 执行端，两个地址都填写上述 CMS 地址，两个连接密钥都填写同一个密钥，然后分别测试。
+
+```bash
+docker exec "$FRAME_CMS_CONTAINER" cat /config/frame-executor.token
+```
+
+若已存在 `/config/frame-bridge.token`，查询端会优先使用它；密钥不同会导致查询与下发的认证结果不一致，需先核对现有配置，不要直接删除。重装或迁移 CMS 时应一起备份密钥、配置文件、增强插件及 CMS 数据库。`frame-registry-established` 是固定来源保护标记；数据库中的注册表缺失时，不要删除标记或清空注册表绕过报错，应先备份并核对订阅。
+
 执行端在 CMS 原生媒体订阅中创建记录，先保存并读回 `hdhive_author` 与发布者规则，再激活订阅。逐季固定条目保存在 CMS 配置 `cms_frame_subscriptions_v1` 中；同一作品的多个季可用不同发布者，CMS 查源只解析登记的条目。拾影管理的订阅会屏蔽其他虚拟来源和原生 Telegram 来源，网关故障时不回退到其他发布者。若 CMS 已存在独立维护的同一作品订阅，拒绝覆盖并在网站提示下发失败。
 
 暂停作品、解绑来源、移到回收站会下发该季暂停；同作品仍有其他活动季时，CMS 的整部作品订阅继续运行。失败保留来源并进入待处理，详情可重试下发，后台同步也会重试。恢复记录会恢复下发。网站显示“已下发”只表示 CMS 已接收规则，实际下载与入库结果以 CMS 和 Emby 为准。备份包含 RE0 绑定但不导出密钥；恢复后的下发状态重新确认。CMS 插件升级时应保留适配模块，覆盖前备份。
